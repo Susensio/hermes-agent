@@ -743,7 +743,7 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
 class _Unattended:
     """One non-interactive context and the text every gate uses to explain it."""
     name: str       # "single_query" | "cron" | "unattended"
-    cfg_key: str    # approvals.<cfg_key>: approve|deny
+    cfg_key: str    # approvals.<cfg_key>: approve|smart|deny
     clause: str     # "why nobody can approve" (lower-case sentence fragment)
     scope: str      # "in cron jobs" — completes "To allow ... {scope}"
     trust: str      # execute_code: "approve only if {trust}"
@@ -885,14 +885,14 @@ def _log_unattended_refusal(command: str, description: str, pattern_key: str, pa
                             session_key: str, reason: str) -> None:
     """Tell the observer hooks (the approval log) that an unattended run was refused, and why. Never raises."""
     try:
-        from agent.redact import redact_sensitive_text
+        from agent.redact import redact_sensitive_text  # health: allow PLC0415 -- lazy like _smart_verdict: the gate stays light
         approval_context._fire_approval_hook(
             "post_approval_response",
             command=redact_sensitive_text(command, force=True),
             description=redact_sensitive_text(reason, force=True),
             pattern_key=pattern_key, pattern_keys=list(pattern_keys), session_key=session_key,
             surface="unattended", choice="unattended_refused", decided_by="policy")
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- observability must never change or break a refusal
         logger.debug("Unattended refusal hook failed: %s", exc)
 
 
@@ -1365,6 +1365,8 @@ def _run_approval_gate(
             "unattended": unattended_deny_message,
         }
         contexts, denial = _unattended_scan()
+        # The guardian never decides these (attended smart mode asks a person too): it would only see a label.
+        denial = denial or next((ctx for ctx in contexts if ctx.mode() == "smart"), None)
         if denial is not None:
             message = deny_messages[denial.name]
             if not message and denial.name == "unattended":
@@ -1375,13 +1377,6 @@ def _run_approval_gate(
             elif not message:
                 message = denial.block_message(subject, noun=noun, advice=advice)
             return _blocked(message, pattern_key=pattern_key, description=description)
-        for ctx in contexts:
-            if ctx.mode() == "smart":
-                smart_result = _unattended_smart(_ACTION_GATE, display_target, description, pattern_key,
-                                                 pattern_keys or [pattern_key])
-                if smart_result is None:
-                    return _approved()
-                return _blocked(smart_result["message"], pattern_key=pattern_key, description=description)
         if any(ctx.name == "single_query" for ctx in contexts):
             # Keeps the single-query log line; the fail-closed branch below fires only
             # when no unattended context is active, and any deny already returned above.
